@@ -1,7 +1,12 @@
+import {
+    EssrAuthenticator,
+    SignedHeaderAuthenticator,
+    Authenticator,
+} from '../core/authing.ts';
+import { HEADER_SIG_SENDER, HEADER_SIG_TIME } from '../core/httping.ts';
 import { components } from '../../types/keria-api-schema.ts';
-import { Authenticater } from '../core/authing.ts';
-import { HEADER_SIG_TIME } from '../core/httping.ts';
 import { ExternalModule, IdentifierManagerFactory } from '../core/keeping.ts';
+import { CesrNumber } from '../core/number.ts';
 import { Tier } from '../core/salter.ts';
 
 import { Identifier } from './aiding.ts';
@@ -20,6 +25,11 @@ const DEFAULT_BOOT_URL = 'http://localhost:3903';
 // Export type outside the class
 export type AgentResourceResult = components['schemas']['AgentResourceResult'];
 
+/** Cancellation options for booting or connecting a Signify client. */
+export interface ConnectionOptions {
+    signal?: AbortSignal;
+}
+
 class State {
     agent: any | null;
     controller: any | null;
@@ -34,21 +44,34 @@ class State {
     }
 }
 
+export enum AuthMode {
+    SignedHeaders = 'SIGNED_HEADERS',
+    ESSR = 'ESSR',
+}
+
+function jsonBody(data: unknown): string | null {
+    // typed as string, but returns undefined for undefined/functions/symbols
+    const json: string | undefined = JSON.stringify(data);
+    return json ?? null;
+}
+
 /**
  * An in-memory key manager that can connect to a KERIA Agent and use it to
  * receive messages and act as a proxy for multi-signature operations and delegation operations.
  */
 export class SignifyClient {
-    public controller: Controller;
-    public url: string;
-    public bran: string;
-    public pidx: number;
-    public agent: Agent | null;
-    public authn: Authenticater | null;
-    public manager: IdentifierManagerFactory | null;
-    public tier: Tier;
-    public bootUrl: string;
-    public exteralModules: ExternalModule[];
+    controller: Controller;
+    url: string;
+    bran: string;
+    pidx: number;
+    agent: Agent | null;
+    authn: Authenticator | null;
+    manager: IdentifierManagerFactory | null;
+    tier: Tier;
+    bootUrl: string;
+    exteralModules: ExternalModule[];
+    authMode: AuthMode;
+
     private _identifiers = new Identifier(this);
     private _operations = new Operations(this);
     private _keyEvents = new KeyEvents(this);
@@ -80,7 +103,8 @@ export class SignifyClient {
         bran: string,
         tier: Tier = Tier.low,
         bootUrl: string = DEFAULT_BOOT_URL,
-        externalModules: ExternalModule[] = []
+        externalModules: ExternalModule[] = [],
+        authMode: AuthMode = AuthMode.SignedHeaders
     ) {
         this.url = url;
         if (bran.length < 21) {
@@ -95,6 +119,7 @@ export class SignifyClient {
         this.tier = tier;
         this.bootUrl = bootUrl;
         this.exteralModules = externalModules;
+        this.authMode = authMode;
     }
 
     get data() {
@@ -104,9 +129,10 @@ export class SignifyClient {
     /**
      * Boot a KERIA agent
      * @async
+     * @param {ConnectionOptions} [options] Cancellation options
      * @returns {Promise<Response>} A promise to the result of the boot
      */
-    async boot(): Promise<Response> {
+    async boot(options: ConnectionOptions = {}): Promise<Response> {
         const [evt, sign] = this.controller?.event ?? [];
         const data = {
             icp: evt.sad,
@@ -122,18 +148,22 @@ export class SignifyClient {
             headers: {
                 'Content-Type': 'application/json',
             },
+            signal: options.signal,
         });
     }
 
     /**
      * Get state of the agent and the client
      * @async
+     * @param {ConnectionOptions} [options] Cancellation options
      * @returns {Promise<Response>} A promise to the state
      */
-    async state(): Promise<State> {
+    async state(options: ConnectionOptions = {}): Promise<State> {
         const caid = this.controller?.pre;
 
-        const res = await fetch(this.url + `/agent/${caid}`);
+        const res = await fetch(this.url + `/agent/${caid}`, {
+            signal: options.signal,
+        });
         if (res.status == 404) {
             throw new Error(`agent does not exist for controller ${caid}`);
         }
@@ -147,13 +177,17 @@ export class SignifyClient {
         return state;
     }
 
-    /**  Connect to a KERIA agent
+    /**
+     * Connect to an existing KERIA Agent and restore its in-memory Controller,
+     * load agent state, and initialize authenticated client services.
+     *
      * @async
+     * @param {ConnectionOptions} [options] Cancellation options
      */
-    async connect() {
-        const state = await this.state();
+    async connect(options: ConnectionOptions = {}) {
+        const state = await this.state(options);
         this.pidx = state.pidx;
-        //Create controller representing the local client AID
+        // Restore the controller from KERIA's authoritative persisted state.
         this.controller = new Controller(
             this.bran,
             this.tier,
@@ -163,22 +197,39 @@ export class SignifyClient {
         this.controller.ridx = state.ridx !== undefined ? state.ridx : 0;
         // Create agent representing the AID of KERIA cloud agent
         this.agent = new Agent(state.agent);
-        if (this.agent.anchor != this.controller.pre) {
+        if (this.agent.anchor !== this.controller.pre) {
             throw Error(
                 'commitment to controller AID missing in agent inception event'
             );
         }
-        if (this.controller.serder.sad.s == 0) {
-            await this.approveDelegation();
+
+        const controllerSequence = state.controller?.state?.s;
+        if (typeof controllerSequence !== 'string') {
+            throw new Error(
+                'KERIA controller state is missing a string sequence number'
+            );
         }
+
+        if (new CesrNumber({}, controllerSequence).num === 0) {
+            await this.approveDelegation(options);
+        }
+
         this.manager = new IdentifierManagerFactory(
             this.controller.salter,
             this.exteralModules
         );
-        this.authn = new Authenticater(
-            this.controller.signer,
-            this.agent.verfer!
-        );
+
+        if (this.authMode === AuthMode.SignedHeaders) {
+            this.authn = new SignedHeaderAuthenticator(
+                this.controller.signer,
+                this.agent.verfer!
+            );
+        } else {
+            this.authn = new EssrAuthenticator(
+                this.controller.signer,
+                this.agent.verfer!
+            );
+        }
     }
 
     /**
@@ -186,73 +237,64 @@ export class SignifyClient {
      * @async
      * @param {string} path Path to the resource
      * @param {string} method HTTP method
-     * @param {any} data Data to be sent in the body of the resource
+     * @param {unknown} [data] Data to be sent in the body of the resource
      * @param {Headers} [extraHeaders] Optional extra headers to be sent with the request
      * @returns {Promise<Response>} A promise to the result of the fetch
      */
     async fetch(
         path: string,
         method: string,
-        data: any,
+        data?: unknown,
         extraHeaders?: Headers
     ): Promise<Response> {
-        const headers = new Headers();
-        let signed_headers = new Headers();
-        const final_headers = new Headers();
+        if (!this.authn) {
+            throw new Error('Client needs to call connect first');
+        }
 
-        headers.set('Signify-Resource', this.controller.pre);
+        const headers = new Headers();
+        headers.set(HEADER_SIG_SENDER, this.controller.pre);
         headers.set(
             HEADER_SIG_TIME,
             new Date().toISOString().replace('Z', '000+00:00')
         );
-        headers.set('Content-Type', 'application/json');
 
-        const _body = method == 'GET' ? null : JSON.stringify(data);
-
-        if (this.authn) {
-            signed_headers = this.authn.sign(
-                headers,
-                method,
-                path.split('?')[0]
-            );
-        } else {
-            throw new Error('client need to call connect first');
-        }
-
-        signed_headers.forEach((value, key) => {
-            final_headers.set(key, value);
-        });
-        if (extraHeaders !== undefined) {
+        if (extraHeaders) {
             extraHeaders.forEach((value, key) => {
-                final_headers.append(key, value);
+                headers.append(key, value);
             });
         }
-        const res = await fetch(this.url + path, {
-            method: method,
-            body: _body,
-            headers: final_headers,
-        });
-        if (!res.ok) {
-            const error = await res.text();
-            const message = `HTTP ${method} ${path} - ${res.status} ${res.statusText} - ${error}`;
-            throw new Error(message);
-        }
-        const isSameAgent =
-            this.agent?.pre === res.headers.get('signify-resource');
-        if (!isSameAgent) {
-            throw new Error('message from a different remote agent');
+
+        const body = method === 'GET' ? null : jsonBody(data);
+        if (body) {
+            headers.set('Content-Type', 'application/json');
         }
 
-        const verification = this.authn.verify(
-            res.headers,
+        const baseRequest = new Request(this.url + path, {
             method,
-            path.split('?')[0]
+            body,
+            headers,
+        });
+        const request = await this.authn.prepare(
+            baseRequest,
+            this.controller.pre,
+            this.agent!.pre
         );
-        if (verification) {
-            return res;
-        } else {
-            throw new Error('response verification failed');
+
+        const res = await this.authn.verify(
+            baseRequest,
+            await fetch(request),
+            this.controller.pre,
+            this.agent!.pre
+        );
+
+        if (!res.ok) {
+            const error = await res.text();
+            throw new Error(
+                `HTTP ${method} ${path} - ${res.status} ${res.statusText} - ${error}`
+            );
         }
+
+        return res;
     }
 
     /**
@@ -277,42 +319,47 @@ export class SignifyClient {
         const hab = await this.identifiers().get(aidName);
         const keeper = this.manager!.get(hab);
 
-        const authenticator = new Authenticater(
+        const authenticator = new SignedHeaderAuthenticator(
             keeper.signers[0],
             keeper.signers[0].verfer
         );
 
         const headers = new Headers(req.headers);
-        headers.set('Signify-Resource', hab['prefix']);
+        headers.set(HEADER_SIG_SENDER, hab.prefix);
         headers.set(
             HEADER_SIG_TIME,
             new Date().toISOString().replace('Z', '000+00:00')
         );
 
-        const signed_headers = authenticator.sign(
-            new Headers(headers),
-            req.method ?? 'GET',
-            new URL(url).pathname
+        return await authenticator.prepare(
+            new Request(url, {
+                headers,
+                method: req.method ?? 'GET',
+                body: req.body,
+            }),
+            hab.prefix,
+            hab.prefix
         );
-        req.headers = signed_headers;
-
-        return new Request(url, req);
     }
 
     /**
      * Approve the delegation of the client AID to the KERIA agent
      * @async
+     * @param {ConnectionOptions} [options] Cancellation options
      * @returns {Promise<Response>} A promise to the result of the approval
      */
-    async approveDelegation(): Promise<Response> {
-        const sigs = this.controller.approveDelegation(this.agent!);
+    private async approveDelegation(
+        options: ConnectionOptions = {}
+    ): Promise<Response> {
+        options.signal?.throwIfAborted();
+        const approval = this.controller.approveDelegation(this.agent!);
 
         const data = {
-            ixn: this.controller.serder.sad,
-            sigs: sigs,
+            ixn: approval.event.sad,
+            sigs: approval.signatures,
         };
 
-        return await fetch(
+        const response = await fetch(
             this.url + '/agent/' + this.controller.pre + '?type=ixn',
             {
                 method: 'PUT',
@@ -320,41 +367,18 @@ export class SignifyClient {
                 headers: {
                     'Content-Type': 'application/json',
                 },
+                signal: options.signal,
             }
         );
-    }
+        if (!response.ok) {
+            const body = await response.text();
+            const details = body.length > 0 ? ` - ${body}` : '';
+            throw new Error(
+                `agent delegation approval failed: ${response.status} ${response.statusText}${details}`
+            );
+        }
 
-    /**
-     * Save old client passcode in KERIA agent
-     * @async
-     * @param {string} passcode Passcode to be saved
-     * @returns {Promise<Response>} A promise to the result of the save
-     */
-    async saveOldPasscode(passcode: string): Promise<Response> {
-        const caid = this.controller?.pre;
-        const body = { salt: passcode };
-        return await fetch(this.url + '/salt/' + caid, {
-            method: 'PUT',
-            body: JSON.stringify(body),
-            headers: {
-                'Content-Type': 'application/json',
-            },
-        });
-    }
-
-    /**
-     * Delete a saved passcode from KERIA agent
-     * @async
-     * @returns {Promise<Response>} A promise to the result of the deletion
-     */
-    async deletePasscode(): Promise<Response> {
-        const caid = this.controller?.pre;
-        return await fetch(this.url + '/salt/' + caid, {
-            method: 'DELETE',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-        });
+        return response;
     }
 
     /**

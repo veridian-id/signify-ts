@@ -89,6 +89,28 @@ test('delegation-multisig', async () => {
                 delegatee1Oobi.oobis[0],
                 delegatee1Name
             ),
+            // KERIA signs delegation requests with the local delegatee
+            // member's Agent AID, so each delegator must know either sender.
+            resolveOobi(
+                delegator1Client,
+                delegatee1Oobi.oobis[0],
+                delegatee1Name
+            ),
+            resolveOobi(
+                delegator1Client,
+                delegatee2Oobi.oobis[0],
+                delegatee2Name
+            ),
+            resolveOobi(
+                delegator2Client,
+                delegatee1Oobi.oobis[0],
+                delegatee1Name
+            ),
+            resolveOobi(
+                delegator2Client,
+                delegatee2Oobi.oobis[0],
+                delegatee2Name
+            ),
         ]);
     });
     console.log(
@@ -255,8 +277,13 @@ test('delegation-multisig', async () => {
 
     console.log(`${delegatee2Name} joined multisig, waiting for delegator...`);
 
-    const agtee1 = await delegatee1Client.identifiers().get(delegateeGroupName);
-    const agtee2 = await delegatee2Client.identifiers().get(delegateeGroupName);
+    // delegated group is not accepted until the delegator anchors, so no key state yet
+    const agtee1 = await delegatee1Client
+        .identifiers()
+        .get(delegateeGroupName, false);
+    const agtee2 = await delegatee2Client
+        .identifiers()
+        .get(delegateeGroupName, false);
 
     assert.equal(agtee1.prefix, agtee2.prefix);
     assert.equal(agtee1.name, agtee2.name);
@@ -320,6 +347,16 @@ test('delegation-multisig', async () => {
 
     const teeDone1 = await waitOperation(delegatee1Client, opDelegatee1);
     const teeDone2 = await waitOperation(delegatee2Client, opDelegatee2);
+
+    const [[delegator1Request], [delegator2Request]] = await Promise.all([
+        waitForNotifications(delegator1Client, '/delegate/request'),
+        waitForNotifications(delegator2Client, '/delegate/request'),
+    ]);
+    await Promise.all([
+        markAndRemoveNotification(delegator1Client, delegator1Request),
+        markAndRemoveNotification(delegator2Client, delegator2Request),
+    ]);
+
     console.log('Delegated multisig created!');
 
     const agtee = await delegatee1Client.identifiers().get(delegateeGroupName);
